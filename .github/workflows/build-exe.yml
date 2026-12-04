@@ -1,0 +1,37 @@
+name: Build Windows executable
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: python -m pip install pyinstaller
+
+      - name: Build executable
+        run: pyinstaller --noconsole --onefile --name inventario inventario.py
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: inventario-${{ github.run_number }}
+          name: Inventario build ${{ github.run_number }}
+          files: dist/inventario.exe
+          make_latest: true
