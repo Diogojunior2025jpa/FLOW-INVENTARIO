@@ -301,9 +301,20 @@ class InventoryApp:
         command: Callable[[], object],
         *,
         primary: bool = False,
+        danger: bool = False,
     ) -> tk.Button:
-        background = COLORS["accent"] if primary else COLORS["panel_alt"]
-        foreground = COLORS["background"] if primary else COLORS["text"]
+        background = (
+            COLORS["accent"]
+            if primary
+            else COLORS["panel_alt"]
+        )
+        foreground = (
+            COLORS["background"]
+            if primary
+            else COLORS["danger"]
+            if danger
+            else COLORS["text"]
+        )
         return tk.Button(
             parent,
             text=text,
@@ -385,6 +396,12 @@ class InventoryApp:
             "CONSULTAR PC POR TOMBAMENTO",
             self.open_lookup,
         ).pack(fill="x")
+        self._button(
+            actions,
+            "CONSULTAR NA DESCRIÇÃO DO PC",
+            self.show_computer_description,
+            danger=True,
+        ).pack(fill="x", pady=(10, 0))
 
         footer = tk.Frame(
             self.root,
@@ -562,6 +579,23 @@ class InventoryApp:
         )
         window.bind("<Return>", lambda _event: save())
         window.bind("<Escape>", lambda _event: window.destroy())
+
+    def show_computer_description(self) -> None:
+        try:
+            description = get_computer_description()
+        except OSError as error:
+            messagebox.showerror(
+                "Descrição do computador",
+                f"Não foi possível consultar a descrição do Windows:\n\n{error}",
+                parent=self.root,
+            )
+            return
+
+        messagebox.showinfo(
+            "Descrição do computador",
+            f"Descrição atual do PC:\n\n{description or '(Descrição vazia)'}",
+            parent=self.root,
+        )
 
     def open_lookup(self) -> None:
         window = tk.Toplevel(self.root)
