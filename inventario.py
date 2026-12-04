@@ -1,4 +1,5 @@
 from datetime import datetime
+import ctypes
 import os
 from pathlib import Path
 import re
@@ -75,13 +76,27 @@ def sanitize_asset_tag(value: str) -> str:
     return re.sub(r'[\\/:*?"<>|]', "", value).strip().rstrip(". ")
 
 
+def format_computer_description(
+    cpu_tag: str, monitors: list[str], printer: str
+) -> str:
+    parts = [f"CPU {cpu_tag}"]
+    monitor_tags = [tag.strip() for tag in monitors if tag.strip()]
+    if monitor_tags:
+        parts.append(f"MON {' '.join(monitor_tags)}")
+    if printer.strip():
+        parts.append(f"IMP {printer.strip()}")
+    return " ".join(parts)
+
+
 def format_inventory(sector: str, cpu_tag: str, monitors: list[str], printer: str) -> str:
     collected_at = datetime.now().astimezone().strftime("%d/%m/%Y %H:%M:%S")
+    computer_description = format_computer_description(cpu_tag, monitors, printer)
     lines = [
         "INVENTÁRIO DE EQUIPAMENTOS - TRT13",
         f"Setor/pasta: {sector}",
         f"Data/hora da coleta: {collected_at}",
         f"Tombo da CPU: {cpu_tag}",
+        f"Descrição do computador: {computer_description}",
     ]
     lines.extend(
         f"Monitor {number}: {value or 'Não informado'}"
@@ -89,6 +104,114 @@ def format_inventory(sector: str, cpu_tag: str, monitors: list[str], printer: st
     )
     lines.append(f"Impressora: {printer or 'Não informada'}")
     return "\n".join(lines) + "\n"
+
+
+class _ServerInfo1005(ctypes.Structure):
+    _fields_ = [("comment", ctypes.c_wchar_p)]
+
+
+class _ServerInfo101(ctypes.Structure):
+    _fields_ = [
+        ("platform_id", ctypes.c_uint32),
+        ("name", ctypes.c_wchar_p),
+        ("version_major", ctypes.c_uint32),
+        ("version_minor", ctypes.c_uint32),
+        ("server_type", ctypes.c_uint32),
+        ("comment", ctypes.c_wchar_p),
+    ]
+
+
+def is_windows_platform() -> bool:
+    return os.name == "nt"
+
+
+def is_user_admin() -> bool:
+    windows_dll = getattr(ctypes, "windll", None)
+    if windows_dll is None:
+        return False
+    try:
+        check_admin = windows_dll.shell32.IsUserAnAdmin
+    except AttributeError as error:
+        raise OSError("Não foi possível verificar a elevação UAC.") from error
+    check_admin.argtypes = []
+    check_admin.restype = ctypes.c_int
+    return bool(check_admin())
+
+
+def _netapi32():
+    loader = getattr(ctypes, "WinDLL", None)
+    if loader is None:
+        raise OSError("A descrição do computador só pode ser acessada no Windows.")
+    return loader("Netapi32.dll")
+
+
+def _netapi_function(netapi32, name: str):
+    try:
+        return getattr(netapi32, name)
+    except AttributeError as error:
+        raise OSError(f"A função do Windows {name} não está disponível.") from error
+
+
+def _raise_netapi_error(operation: str, status: int) -> None:
+    if status == 5:
+        details = "Acesso negado. Execute o aplicativo como administrador."
+    elif status == 2114:
+        details = "O serviço Servidor do Windows não está iniciado."
+    else:
+        details = f"Erro do Windows {status}."
+    raise OSError(f"{operation}: {details}")
+
+
+def set_computer_description(description: str) -> None:
+    """Set the local Windows computer description (server comment)."""
+    netapi32 = _netapi32()
+    set_info = _netapi_function(netapi32, "NetServerSetInfo")
+    set_info.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    set_info.restype = ctypes.c_uint32
+
+    info = _ServerInfo1005(description)
+    status = set_info(None, 1005, ctypes.byref(info), None)
+    if status != 0:
+        _raise_netapi_error("Não foi possível atualizar a descrição do computador", status)
+
+
+def get_computer_description() -> str:
+    """Read the local Windows computer description (server comment)."""
+    netapi32 = _netapi32()
+    get_info = _netapi_function(netapi32, "NetServerGetInfo")
+    get_info.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.POINTER(_ServerInfo101)),
+    ]
+    get_info.restype = ctypes.c_uint32
+    free_buffer = _netapi_function(netapi32, "NetApiBufferFree")
+    free_buffer.argtypes = [ctypes.c_void_p]
+    free_buffer.restype = ctypes.c_uint32
+
+    buffer = ctypes.POINTER(_ServerInfo101)()
+    status = get_info(None, 101, ctypes.byref(buffer))
+    if status != 0:
+        _raise_netapi_error("Não foi possível consultar a descrição do computador", status)
+    try:
+        return buffer.contents.comment or ""
+    finally:
+        free_status = free_buffer(ctypes.cast(buffer, ctypes.c_void_p))
+        if free_status != 0:
+            _raise_netapi_error("Não foi possível liberar a resposta do Windows", free_status)
+
+
+def extract_computer_description(contents: str) -> str | None:
+    for line in contents.splitlines():
+        label, separator, value = line.partition(":")
+        if separator and label.strip().casefold() == "descrição do computador":
+            return value.strip()
+    return None
 
 
 def find_inventories(root: Path, tombamento: str) -> list[tuple[Path, str]]:
@@ -379,10 +502,53 @@ class InventoryApp:
                 )
                 return
 
+            computer_description = format_computer_description(
+                cpu_tag, monitors, printer
+            )
+            try:
+                set_computer_description(computer_description)
+            except OSError as error:
+                window.destroy()
+                messagebox.showwarning(
+                    "TXT salvo; descrição não atualizada",
+                    f"O inventário foi salvo em:\n{output_path}\n\n"
+                    "Não foi possível atualizar a descrição do computador:\n"
+                    f"{error}",
+                    parent=self.root,
+                )
+                return
+
+            try:
+                actual_description = get_computer_description()
+            except OSError as error:
+                window.destroy()
+                messagebox.showwarning(
+                    "TXT salvo; atualização não confirmada",
+                    f"O inventário foi salvo em:\n{output_path}\n\n"
+                    "A descrição foi enviada ao Windows, mas não pôde ser "
+                    "confirmada:\n"
+                    f"{error}",
+                    parent=self.root,
+                )
+                return
+
+            if actual_description != computer_description:
+                window.destroy()
+                messagebox.showwarning(
+                    "TXT salvo; descrição divergente",
+                    f"O inventário foi salvo em:\n{output_path}\n\n"
+                    "O Windows retornou uma descrição diferente da solicitada:\n"
+                    f"{actual_description}",
+                    parent=self.root,
+                )
+                return
+
             window.destroy()
             messagebox.showinfo(
                 "Inventário salvo",
-                f"O arquivo foi salvo em:\n{output_path}",
+                f"O arquivo foi salvo em:\n{output_path}\n\n"
+                "Descrição do computador atualizada para:\n"
+                f"{computer_description}",
                 parent=self.root,
             )
 
@@ -442,7 +608,7 @@ class InventoryApp:
         result.insert(
             "1.0",
             f"Origem: {OUTPUT_ROOT}\n"
-            "A consulta é local; a conferência/validação do equipamento é manual.\n",
+            "Digite um tombamento para ver o registro e conferir a descrição atual do Windows.\n",
         )
         result.configure(state="disabled")
 
@@ -466,25 +632,57 @@ class InventoryApp:
                 )
                 return
 
+            try:
+                current_description = get_computer_description()
+                description_error = None
+            except OSError as error:
+                current_description = None
+                description_error = str(error)
+
             result.configure(state="normal")
             result.delete("1.0", "end")
-            if not records:
-                result.insert(
-                    "1.0",
-                    f"Nenhum registro encontrado para “{query}”.\n"
-                    "A consulta procura tombos de CPU, monitores e impressoras "
-                    "salvos em arquivos locais.",
+            report_lines = []
+            if description_error is None:
+                report_lines.append(
+                    f"Descrição atual do PC: {current_description or '(vazia)'}"
                 )
             else:
+                report_lines.append(
+                    f"Não foi possível consultar a descrição do Windows: "
+                    f"{description_error}"
+                )
+
+            if not records:
+                report_lines.append(
+                    f"Nenhum registro encontrado para “{query}”. "
+                    "A busca inclui tombos de CPU, monitores e impressoras."
+                )
+            else:
+                report_lines.append(
+                    f"{len(records)} registro(s) encontrado(s) para “{query}”."
+                )
                 sections = []
                 for path, contents in records:
-                    sections.append(f"ARQUIVO: {path}\n{contents.rstrip()}")
-                result.insert(
-                    "1.0",
-                    f"{len(records)} registro(s) encontrado(s). "
-                    "Confira os dados para validar manualmente.\n\n"
-                    + ("\n\n" + ("-" * 64) + "\n\n").join(sections),
-                )
+                    expected_description = extract_computer_description(contents)
+                    if expected_description is None:
+                        verification = "O TXT não contém uma descrição esperada."
+                    elif description_error is not None:
+                        verification = "Não foi possível comparar com o Windows."
+                    elif current_description == expected_description:
+                        verification = "CONFERE: a descrição atual corresponde ao TXT."
+                    else:
+                        verification = (
+                            "DIVERGÊNCIA: a descrição atual não corresponde ao TXT.\n"
+                            f"Descrição esperada: {expected_description}"
+                        )
+                    sections.append(
+                        f"ARQUIVO: {path}\n{verification}\n{contents.rstrip()}"
+                    )
+                report_lines.extend(sections)
+            result.insert(
+                "1.0",
+                "\n\n" + ("\n\n" + ("-" * 64) + "\n\n").join(report_lines),
+            )
             result.configure(state="disabled")
 
         self._button(search_row, "CONSULTAR", show_result, primary=True).pack(
@@ -496,5 +694,24 @@ class InventoryApp:
 
 if __name__ == "__main__":
     app_root = tk.Tk()
+    if is_windows_platform():
+        try:
+            elevated = is_user_admin()
+        except OSError as error:
+            elevated = False
+            admin_error = str(error)
+        else:
+            admin_error = ""
+        if not elevated:
+            app_root.withdraw()
+            messagebox.showerror(
+                "Permissão administrativa necessária",
+                admin_error
+                or "O aplicativo não foi elevado pelo UAC.\n"
+                "Execute o inventario.exe como administrador.",
+                parent=app_root,
+            )
+            app_root.destroy()
+            raise SystemExit(1)
     InventoryApp(app_root)
     app_root.mainloop()
